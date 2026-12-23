@@ -34,6 +34,8 @@ require_once plugin_dir_path( __FILE__ ) . 'init-start.php';
 function pelago_payment_init() {
     if ( class_exists( 'WC_Payment_Gateway' ) && ! class_exists( 'WC_Pelago_Pay_Gateway' ) ) {
         class WC_Pelago_Pay_Gateway extends WC_Payment_Gateway {
+            protected const MAX_STORED_ATTEMPTS = 20;
+
             public $instructions = '';
             public $appKey = '';
             public $merchantPrikey = '';
@@ -94,6 +96,11 @@ function pelago_payment_init() {
                     array( 'PGPAY_TOKEN', 'PELAGO_PGPAY_TOKEN', 'WC_PELAGO_PGPAY_TOKEN' ),
                     ''
                 );
+
+                // Register loaded runtime secret values so free-text error logging scrubs accidental upstream echoes.
+                pelago_register_runtime_secret( $this->appKey );
+                pelago_register_runtime_secret( $this->merchantPrikey );
+                pelago_register_runtime_secret( $this->pgpayToken );
 
                 $this->callBackUrl = (string) add_query_arg( 'wc-api', 'wc_pelagopay_gateway', home_url( '/' ) );
 
@@ -214,6 +221,150 @@ function pelago_payment_init() {
             }
 
             /**
+             * Acquire per-order database advisory mutex (MySQL GET_LOCK) to serialize concurrent IPN/checkout writes.
+             *
+             * @param int $orderId        WooCommerce order ID.
+             * @param int $timeoutSeconds Maximum wait time in seconds.
+             * @return bool True if lock acquired, false on timeout/error.
+             */
+            protected function acquire_order_mutex( int $orderId, int $timeoutSeconds = 10 ): bool {
+                global $wpdb;
+                $lockName = 'pelago_ipn_' . $orderId;
+                if ( isset( $wpdb ) && is_object( $wpdb ) && method_exists( $wpdb, 'get_var' ) && method_exists( $wpdb, 'prepare' ) ) {
+                    $acquired = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lockName, $timeoutSeconds ) );
+                    return (string) $acquired === '1';
+                }
+                return true;
+            }
+
+            /**
+             * Release per-order database advisory mutex (MySQL RELEASE_LOCK).
+             *
+             * @param int $orderId WooCommerce order ID.
+             * @return void
+             */
+            protected function release_order_mutex( int $orderId ): void {
+                global $wpdb;
+                $lockName = 'pelago_ipn_' . $orderId;
+                if ( isset( $wpdb ) && is_object( $wpdb ) && method_exists( $wpdb, 'get_var' ) && method_exists( $wpdb, 'prepare' ) ) {
+                    $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lockName ) );
+                }
+            }
+
+            /**
+             * Clear WordPress/WooCommerce object caches and reload fresh order state inside order mutex.
+             *
+             * @param int $orderId WooCommerce order ID.
+             * @return mixed Fresh WC_Order object or false.
+             */
+            protected function reload_order_fresh( int $orderId ) {
+                if ( function_exists( 'clean_post_cache' ) ) {
+                    clean_post_cache( $orderId );
+                }
+                if ( class_exists( 'WC_Cache_Helper' ) && method_exists( 'WC_Cache_Helper', 'invalidate_cache_group' ) ) {
+                    \WC_Cache_Helper::invalidate_cache_group( 'orders' );
+                }
+                if ( function_exists( 'wp_cache_delete' ) ) {
+                    wp_cache_delete( 'order-' . $orderId, 'orders' );
+                    wp_cache_delete( $orderId, 'posts' );
+                    wp_cache_delete( $orderId, 'post_meta' );
+                }
+                return wc_get_order( $orderId );
+            }
+
+            /**
+             * Read append-only payment attempts map from order meta (supports array or JSON string storage).
+             * Also migrates any single `_pelago_merchant_order_id` entry if present.
+             *
+             * @param object $order WooCommerce order instance.
+             * @return array<string,array<string,mixed>>
+             */
+            protected function get_order_payment_attempts( $order ): array {
+                $raw      = $order->get_meta( '_pelago_payment_attempts', true );
+                $attempts = array();
+
+                if ( is_array( $raw ) ) {
+                    $attempts = $raw;
+                } elseif ( is_string( $raw ) && trim( $raw ) !== '' ) {
+                    $decoded = json_decode( $raw, true );
+                    if ( is_array( $decoded ) ) {
+                        $attempts = $decoded;
+                    }
+                }
+
+                $normalized = array();
+                foreach ( $attempts as $moid => $info ) {
+                    $moidKey = trim( (string) $moid );
+                    if ( $moidKey === '' || ! is_array( $info ) ) {
+                        continue;
+                    }
+                    $normalized[ $moidKey ] = $info;
+                }
+
+                // Backward compatibility with single-meta orders created prior to multi-attempt map.
+                $singleMoid = trim( (string) $order->get_meta( '_pelago_merchant_order_id', true ) );
+                $singleUsd  = trim( (string) $order->get_meta( '_pelago_expected_usd_amount', true ) );
+                $singleCur  = strtoupper( trim( (string) $order->get_meta( '_pelago_expected_currency', true ) ) );
+                if ( $singleMoid !== '' && ! isset( $normalized[ $singleMoid ] ) && $singleUsd !== '' ) {
+                    $normalized[ $singleMoid ] = array(
+                        'expected_usd' => $singleUsd,
+                        'currency'     => ( $singleCur !== '' ) ? $singleCur : 'USD',
+                        'created_at'   => 0,
+                        'state'        => 'legacy_single',
+                    );
+                }
+
+                return $normalized;
+            }
+
+            /**
+             * Persist payment attempts map (stored as JSON string for consistent WP postmeta / HPOS / test stub behavior),
+             * keeping up to MAX_STORED_ATTEMPTS entries while never evicting a settled attempt.
+             *
+             * @param object $order    WooCommerce order instance.
+             * @param array  $attempts Map of merchantOrderId => attempt metadata.
+             * @return void
+             */
+            protected function save_order_payment_attempts( $order, array $attempts ): void {
+                if ( count( $attempts ) > self::MAX_STORED_ATTEMPTS ) {
+                    $settledMoid = trim( (string) $order->get_meta( '_pelago_settled_merchant_order_id', true ) );
+                    $settledData = ( $settledMoid !== '' && isset( $attempts[ $settledMoid ] ) )
+                        ? $attempts[ $settledMoid ]
+                        : null;
+
+                    $attempts = array_slice( $attempts, -self::MAX_STORED_ATTEMPTS, null, true );
+                    if ( $settledData !== null && ! isset( $attempts[ $settledMoid ] ) ) {
+                        $attempts                 = array_slice( $attempts, -( self::MAX_STORED_ATTEMPTS - 1 ), null, true );
+                        $attempts[ $settledMoid ] = $settledData;
+                    }
+                }
+
+                $encoded = function_exists( 'wp_json_encode' )
+                    ? wp_json_encode( $attempts, JSON_UNESCAPED_SLASHES )
+                    : json_encode( $attempts, JSON_UNESCAPED_SLASHES );
+
+                $order->update_meta_data( '_pelago_payment_attempts', is_string( $encoded ) ? $encoded : '{}' );
+            }
+
+            /**
+             * Generate a collision-free `<orderId>_<unixTs>[_<seq>]` merchantOrderId within max 32 chars.
+             *
+             * @param int   $orderId          WooCommerce order ID.
+             * @param array $existingAttempts Existing attempts map on order.
+             * @return string
+             */
+            protected function generate_unique_merchant_order_id( int $orderId, array $existingAttempts ): string {
+                $base      = $orderId . '_' . time();
+                $candidate = $base;
+                $seq       = 1;
+                while ( isset( $existingAttempts[ $candidate ] ) ) {
+                    $candidate = $base . '_' . $seq;
+                    $seq++;
+                }
+                return $candidate;
+            }
+
+            /**
              * Execute currency conversion HTTP call (isolated for clean transport & testability).
              *
              * @param string $url     Currency conversion endpoint URL.
@@ -228,6 +379,7 @@ function pelago_payment_init() {
                         'url'  => $url,
                         'data' => $data,
                         'qt'   => $headers,
+                        'time' => PELAGO_CURRENCY_HTTP_TIMEOUT,
                     )
                 );
             }
@@ -260,13 +412,14 @@ function pelago_payment_init() {
                         return array( 'result' => 'failure' );
                     }
 
-                    $is_test_mode   = ( $this->testMode === 'yes' );
-                    $default_pgpay  = $is_test_mode ? 'https://pgpay-stage.weroam.xyz' : 'https://pgpay.weroam.xyz';
-                    $override_pgpay = pelago_resolve_config_value( array( 'PELAGO_PGPAY_API_URL', 'PGPAY_API_URL' ), '' );
-                    $api_url        = ( $override_pgpay !== '' && pelago_is_https_url( $override_pgpay ) )
+                    $numeric_order_id = (int) $order->get_id();
+                    $is_test_mode     = ( $this->testMode === 'yes' );
+                    $default_pgpay    = $is_test_mode ? 'https://pgpay-stage.weroam.xyz' : 'https://pgpay.weroam.xyz';
+                    $override_pgpay   = pelago_resolve_config_value( array( 'PELAGO_PGPAY_API_URL', 'PGPAY_API_URL' ), '' );
+                    $api_url          = ( $override_pgpay !== '' && pelago_is_https_url( $override_pgpay ) )
                         ? rtrim( $override_pgpay, '/' )
                         : $default_pgpay;
-                    $pelago_api_url = $is_test_mode ? 'https://stage-api.pelagotech.com' : 'https://api.pelagotech.com';
+                    $pelago_api_url   = $is_test_mode ? 'https://stage-api.pelagotech.com' : 'https://api.pelagotech.com';
 
                     $required_configs = array(
                         'merchantId'        => 'merchantId is not set',
@@ -278,7 +431,7 @@ function pelago_payment_init() {
                     foreach ( $required_configs as $config => $error_msg ) {
                         if ( trim( (string) $this->$config ) === '' ) {
                             $order->add_order_note( 'PelagoPay configuration error: ' . $error_msg );
-                            writeLog( $this->testMode, 'Configuration missing: ' . $config, array( 'order_id' => $order->get_id() ) );
+                            writeLog( $this->testMode, 'Configuration missing: ' . $config, array( 'order_id' => $numeric_order_id ) );
                             wc_add_notice( 'Payment configuration error, please contact merchant!', 'error' );
                             return array( 'result' => 'failure' );
                         }
@@ -288,7 +441,7 @@ function pelago_payment_init() {
                     $payment_currency = strtolower( trim( (string) $order->get_currency() ) );
 
                     $currency_data = array(
-                        'order_id'     => $order->get_id(),
+                        'order_id'     => $numeric_order_id,
                         'currencyCode' => $payment_currency,
                         'total_amount' => $store_total,
                     );
@@ -308,11 +461,16 @@ function pelago_payment_init() {
                         : null;
 
                     if ( ! is_array( $res ) || ! isset( $res['code'] ) || $res['code'] !== 1 || ! isset( $res['data'] ) ) {
-                        $error_msg = ( is_array( $res ) && isset( $res['msg'] ) && is_string( $res['msg'] ) )
-                            ? sanitize_text_field( $res['msg'] )
-                            : 'Currency conversion failed';
-                        $order->add_order_note( 'Currency conversion failed: ' . $error_msg );
-                        writeLog( $this->testMode, 'Currency conversion failed', array( 'order_id' => $order->get_id(), 'response' => $res ) );
+                        $upstream_code = is_array( $res ) && isset( $res['code'] ) ? $res['code'] : null;
+                        $order->add_order_note( 'Currency conversion failed.' );
+                        writeLog(
+                            $this->testMode,
+                            'Currency conversion failed',
+                            array(
+                                'order_id'      => $numeric_order_id,
+                                'upstream_code' => $upstream_code,
+                            )
+                        );
                         wc_add_notice( 'Currency conversion failed, please try again later!', 'error' );
                         return array( 'result' => 'failure' );
                     }
@@ -324,19 +482,62 @@ function pelago_payment_init() {
                         writeLog(
                             $this->testMode,
                             'Invalid converted USD amount rejected',
-                            array( 'order_id' => $order->get_id(), 'raw_amount' => $res['data'] )
+                            array( 'order_id' => $numeric_order_id )
                         );
                         wc_add_notice( 'Currency conversion failed, please try again later!', 'error' );
                         return array( 'result' => 'failure' );
                     }
 
-                    $merchant_order_id = $order->get_id() . '_' . time();
+                    // Validate private key signing capability BEFORE mutating order attempts metadata.
+                    $probe_sign = encodeSHA256withRSA( 'pelago_sign_probe', $this->merchantPrikey );
+                    if ( ! is_string( $probe_sign ) || $probe_sign === '' ) {
+                        $order->add_order_note( 'PelagoPay request signing failed.' );
+                        writeLog( $this->testMode, 'RSA signing failed during process_payment', array( 'order_id' => $numeric_order_id ) );
+                        wc_add_notice( 'Payment configuration error, please contact merchant!', 'error' );
+                        return array( 'result' => 'failure' );
+                    }
 
-                    // Persist expected USD amount & merchantOrderId BEFORE remote call for strong callback binding.
-                    $order->update_meta_data( '_pelago_expected_usd_amount', $expected_usd );
-                    $order->update_meta_data( '_pelago_merchant_order_id', $merchant_order_id );
-                    $order->update_meta_data( '_pelago_expected_currency', 'USD' );
-                    $order->save();
+                    // Append new attempt inside per-order mutex without overwriting previous valid attempts!
+                    if ( ! $this->acquire_order_mutex( $numeric_order_id, 10 ) ) {
+                        writeLog( $this->testMode, 'Failed to acquire order mutex during process_payment', array( 'order_id' => $numeric_order_id ) );
+                        wc_add_notice( 'Order is currently being processed, please wait a moment!', 'error' );
+                        return array( 'result' => 'failure' );
+                    }
+
+                    $merchant_order_id = '';
+                    try {
+                        $freshOrder = $this->reload_order_fresh( $numeric_order_id );
+                        if ( is_object( $freshOrder ) ) {
+                            $order = $freshOrder;
+                        }
+                        $statusNow = strtolower( trim( (string) $order->get_status() ) );
+                        if (
+                            ( method_exists( $order, 'is_paid' ) && $order->is_paid() ) ||
+                            in_array( $statusNow, array( 'processing', 'completed', 'refunded' ), true )
+                        ) {
+                            wc_add_notice( 'This order has already been paid.', 'error' );
+                            return array( 'result' => 'failure' );
+                        }
+
+                        $attempts                         = $this->get_order_payment_attempts( $order );
+                        $merchant_order_id                = $this->generate_unique_merchant_order_id( $numeric_order_id, $attempts );
+                        $attempts[ $merchant_order_id ]   = array(
+                            'expected_usd' => $expected_usd,
+                            'currency'     => 'USD',
+                            'created_at'   => time(),
+                            'state'        => 'initiated',
+                        );
+                        $this->save_order_payment_attempts( $order, $attempts );
+                        $order->update_meta_data( '_pelago_expected_currency', 'USD' );
+                        // Maintain legacy meta only if none exists yet, never clobbering an active attempt on retry failure.
+                        if ( trim( (string) $order->get_meta( '_pelago_merchant_order_id', true ) ) === '' ) {
+                            $order->update_meta_data( '_pelago_merchant_order_id', $merchant_order_id );
+                            $order->update_meta_data( '_pelago_expected_usd_amount', $expected_usd );
+                        }
+                        $order->save();
+                    } finally {
+                        $this->release_order_mutex( $numeric_order_id );
+                    }
 
                     $da0 = array(
                         'merchantId'      => (string) $this->merchantId,
@@ -350,7 +551,7 @@ function pelago_payment_init() {
                     $sign  = encodeSHA256withRSA( $sData, $this->merchantPrikey );
                     if ( ! is_string( $sign ) || $sign === '' ) {
                         $order->add_order_note( 'PelagoPay request signing failed.' );
-                        writeLog( $this->testMode, 'RSA signing failed during process_payment', array( 'order_id' => $order->get_id() ) );
+                        writeLog( $this->testMode, 'RSA signing failed for order payload', array( 'order_id' => $numeric_order_id ) );
                         wc_add_notice( 'Payment configuration error, please contact merchant!', 'error' );
                         return array( 'result' => 'failure' );
                     }
@@ -373,11 +574,17 @@ function pelago_payment_init() {
                         : null;
 
                     if ( ! is_array( $php_result ) || ! isset( $php_result['code'] ) || $php_result['code'] !== 0 ) {
-                        $upstream_msg = ( is_array( $php_result ) && isset( $php_result['msg'] ) && is_string( $php_result['msg'] ) )
-                            ? sanitize_text_field( $php_result['msg'] )
-                            : 'Order creation request failed';
-                        $order->add_order_note( 'PelagoPay create order failed: ' . $upstream_msg );
-                        writeLog( $this->testMode, 'Pelago create order failed', array( 'order_id' => $order->get_id(), 'response' => $php_result ) );
+                        $upstream_code = is_array( $php_result ) && isset( $php_result['code'] ) ? $php_result['code'] : null;
+                        $order->add_order_note( 'PelagoPay create order failed.' );
+                        writeLog(
+                            $this->testMode,
+                            'Pelago create order failed',
+                            array(
+                                'order_id'        => $numeric_order_id,
+                                'merchantOrderId' => $merchant_order_id,
+                                'upstream_code'   => $upstream_code,
+                            )
+                        );
                         wc_add_notice( 'Payment request failed, please try again later!', 'error' );
                         return array( 'result' => 'failure' );
                     }
@@ -392,17 +599,43 @@ function pelago_payment_init() {
                             $this->testMode,
                             'Rejected invalid or non-whitelisted redirectUrl',
                             array(
-                                'order_id'    => $order->get_id(),
-                                'redirectUrl' => $redirect_url,
+                                'order_id'        => $numeric_order_id,
+                                'merchantOrderId' => $merchant_order_id,
+                                'redirectUrl'     => $redirect_url,
                             )
                         );
                         wc_add_notice( 'Payment link verification failed, please contact merchant!', 'error' );
                         return array( 'result' => 'failure' );
                     }
 
-                    if ( ! empty( $php_result['data']['pelagoOrderId'] ) && is_string( $php_result['data']['pelagoOrderId'] ) ) {
-                        $order->update_meta_data( '_pelago_order_id', sanitize_text_field( $php_result['data']['pelagoOrderId'] ) );
-                        $order->save();
+                    $pelago_oid = ( ! empty( $php_result['data']['pelagoOrderId'] ) && is_string( $php_result['data']['pelagoOrderId'] ) )
+                        ? sanitize_text_field( $php_result['data']['pelagoOrderId'] )
+                        : '';
+
+                    // Record created state & pelagoOrderId on this attempt under mutex without disturbing earlier attempts.
+                    if ( $this->acquire_order_mutex( $numeric_order_id, 10 ) ) {
+                        try {
+                            $freshOrder = $this->reload_order_fresh( $numeric_order_id );
+                            if ( is_object( $freshOrder ) ) {
+                                $order = $freshOrder;
+                            }
+                            $attempts = $this->get_order_payment_attempts( $order );
+                            if ( isset( $attempts[ $merchant_order_id ] ) && is_array( $attempts[ $merchant_order_id ] ) ) {
+                                $attempts[ $merchant_order_id ]['state'] = 'created';
+                                if ( $pelago_oid !== '' ) {
+                                    $attempts[ $merchant_order_id ]['pelago_order_id'] = $pelago_oid;
+                                }
+                                $this->save_order_payment_attempts( $order, $attempts );
+                            }
+                            $order->update_meta_data( '_pelago_merchant_order_id', $merchant_order_id );
+                            $order->update_meta_data( '_pelago_expected_usd_amount', $expected_usd );
+                            if ( $pelago_oid !== '' ) {
+                                $order->update_meta_data( '_pelago_order_id', $pelago_oid );
+                            }
+                            $order->save();
+                        } finally {
+                            $this->release_order_mutex( $numeric_order_id );
+                        }
                     }
 
                     return array(
@@ -539,12 +772,16 @@ function pelago_payment_init() {
             }
 
             /**
-             * Core IPN processor with strict RSA check, strong order/amount/currency/merchantOrderId binding, and idempotency.
+             * Core IPN processor with strict RSA check, DB advisory mutex, fresh order reload,
+             * multi-attempt merchantOrderId binding, production Fiat/Crypto/ROAM amount verification, and idempotency.
              *
              * @return array{ok:bool,http_code:int,body:string}
              */
             public function handle_ipn_request(): array {
-                $order = null;
+                $order           = null;
+                $client_order_id = 0;
+                $lock_acquired   = false;
+
                 try {
                     $res_data = $this->get_ipn_payload();
                     if ( empty( $res_data ) ) {
@@ -561,9 +798,13 @@ function pelago_payment_init() {
                         return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:no signature' );
                     }
 
-                    // Enforce strict RSA-SHA256 verification (reuses cached verification if check_ipn_request_is_valid already ran).
+                    // Enforce strict RSA-SHA256 verification before touching database lock.
                     if ( ! $this->check_ipn_request_is_valid() ) {
-                        writeLog( $this->testMode, 'Signature verification failed in handle_ipn_request', $res_data );
+                        writeLog(
+                            $this->testMode,
+                            'Signature verification failed in handle_ipn_request',
+                            array( 'merchantOrderId' => $arrOrderData['merchantOrderId'] )
+                        );
                         return array( 'ok' => false, 'http_code' => 403, 'body' => 'failed:signature not match' );
                     }
 
@@ -574,7 +815,19 @@ function pelago_payment_init() {
                     }
                     $client_order_id = (int) $idMatches[1];
 
-                    $order = wc_get_order( $client_order_id );
+                    // B1: Acquire per-order DB advisory lock BEFORE reading order state, and always release in finally.
+                    if ( ! $this->acquire_order_mutex( $client_order_id, 10 ) ) {
+                        writeLog(
+                            $this->testMode,
+                            'IPN temporary lock contention: could not acquire order mutex',
+                            array( 'order_id' => $client_order_id, 'merchantOrderId' => $merchant_order_id )
+                        );
+                        return array( 'ok' => false, 'http_code' => 503, 'body' => 'failed:order lock timeout' );
+                    }
+                    $lock_acquired = true;
+
+                    // Reload fresh uncached order inside mutex so concurrent callbacks see committed state.
+                    $order = $this->reload_order_fresh( $client_order_id );
                     if (
                         ! $order ||
                         ! is_object( $order ) ||
@@ -600,10 +853,20 @@ function pelago_payment_init() {
                         return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:payment method mismatch' );
                     }
 
-                    // 2. Verify merchantId matches configured gateway merchantId when present in callback.
-                    if ( isset( $arrOrderData['merchantId'] ) && trim( (string) $arrOrderData['merchantId'] ) !== '' ) {
-                        $configured_merchant = trim( (string) $this->merchantId );
-                        $callback_merchant   = trim( (string) $arrOrderData['merchantId'] );
+                    // Determine payment type from authoritative Pelago production schema:
+                    // Fiat carries non-empty scenarioCode & pelagoOrderId (no merchantId); Crypto carries merchantId.
+                    $isFiatPayment = ! empty( $arrOrderData['scenarioCode'] ) && ! empty( $arrOrderData['pelagoOrderId'] );
+
+                    // 2. Verify merchantId: mandatory on Crypto callbacks; optional on Fiat callbacks (verified if present).
+                    $configured_merchant = trim( (string) $this->merchantId );
+                    $has_callback_merch  = isset( $arrOrderData['merchantId'] ) && trim( (string) $arrOrderData['merchantId'] ) !== '';
+
+                    if ( ! $isFiatPayment && ! $has_callback_merch ) {
+                        writeLog( $this->testMode, 'IPN rejected: missing merchantId in crypto callback', array( 'order_id' => $client_order_id ) );
+                        return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:missing merchantId' );
+                    }
+                    if ( $has_callback_merch ) {
+                        $callback_merchant = trim( (string) $arrOrderData['merchantId'] );
                         if ( $configured_merchant === '' || ! hash_equals( $configured_merchant, $callback_merchant ) ) {
                             writeLog(
                                 $this->testMode,
@@ -617,22 +880,26 @@ function pelago_payment_init() {
                         }
                     }
 
-                    // 3. Verify merchantOrderId exact match against saved meta (with strict prefix fallback only for legacy pre-meta orders).
-                    $saved_merchant_order_id = trim( (string) $order->get_meta( '_pelago_merchant_order_id', true ) );
-                    if ( $saved_merchant_order_id !== '' ) {
-                        if ( ! hash_equals( $saved_merchant_order_id, $merchant_order_id ) ) {
+                    // 3. B2: Multi-attempt merchantOrderId binding (`_pelago_payment_attempts`) + legacy pre-meta USD fallback.
+                    $attempts        = $this->get_order_payment_attempts( $order );
+                    $matched_attempt = null;
+                    $is_legacy_order = empty( $attempts );
+
+                    if ( ! $is_legacy_order ) {
+                        if ( ! isset( $attempts[ $merchant_order_id ] ) || ! is_array( $attempts[ $merchant_order_id ] ) ) {
                             writeLog(
                                 $this->testMode,
-                                'IPN rejected: merchantOrderId mismatch against order meta',
+                                'IPN rejected: merchantOrderId not registered in _pelago_payment_attempts',
                                 array(
                                     'order_id' => $client_order_id,
-                                    'expected' => $saved_merchant_order_id,
                                     'received' => $merchant_order_id,
                                 )
                             );
                             return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:merchantOrderId mismatch' );
                         }
+                        $matched_attempt = $attempts[ $merchant_order_id ];
                     } else {
+                        // Legacy pre-meta order fallback: strictly `<orderId>_<ts>` and USD store currency only.
                         $legacyPattern = '/^' . preg_quote( (string) $client_order_id, '/' ) . '_\d{9,13}$/';
                         if ( ! preg_match( $legacyPattern, $merchant_order_id ) ) {
                             writeLog(
@@ -645,91 +912,246 @@ function pelago_payment_init() {
                             );
                             return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:merchantOrderId invalid' );
                         }
-                    }
-
-                    // 4. Verify callback currency & amount against expected USD amount (tolerance <= 0.01).
-                    $isFiatPayment = ! empty( $arrOrderData['scenarioCode'] ) && ! empty( $arrOrderData['pelagoOrderId'] );
-
-                    $expected_currency = strtoupper( trim( (string) $order->get_meta( '_pelago_expected_currency', true ) ) );
-                    if ( $expected_currency === '' ) {
-                        $expected_currency = 'USD';
-                    }
-
-                    $callback_currency = '';
-                    if ( isset( $arrOrderData['orderCurrency'] ) && trim( (string) $arrOrderData['orderCurrency'] ) !== '' ) {
-                        $callback_currency = strtoupper( trim( (string) $arrOrderData['orderCurrency'] ) );
-                    } elseif ( isset( $arrOrderData['currency'] ) && trim( (string) $arrOrderData['currency'] ) !== '' ) {
-                        $callback_currency = strtoupper( trim( (string) $arrOrderData['currency'] ) );
-                    }
-
-                    if ( $isFiatPayment && $callback_currency === '' ) {
-                        writeLog( $this->testMode, 'IPN rejected: missing orderCurrency in fiat callback', array( 'order_id' => $client_order_id ) );
-                        return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:currency missing' );
-                    }
-                    if ( $callback_currency !== '' && $callback_currency !== $expected_currency ) {
-                        writeLog(
-                            $this->testMode,
-                            'IPN rejected: currency mismatch',
-                            array(
-                                'order_id' => $client_order_id,
-                                'expected' => $expected_currency,
-                                'received' => $callback_currency,
-                            )
+                        if ( strtoupper( trim( (string) $order->get_currency() ) ) !== 'USD' ) {
+                            writeLog(
+                                $this->testMode,
+                                'IPN rejected: legacy pre-meta non-USD order has no verified USD snapshot',
+                                array( 'order_id' => $client_order_id )
+                            );
+                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:expected amount unavailable' );
+                        }
+                        $legacyUsd = pelago_format_usd_amount( $order->get_total() );
+                        if ( $legacyUsd === null ) {
+                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:expected amount unavailable' );
+                        }
+                        $matched_attempt = array(
+                            'expected_usd' => $legacyUsd,
+                            'currency'     => 'USD',
+                            'created_at'   => 0,
+                            'state'        => 'legacy_usd',
                         );
-                        return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:currency mismatch' );
                     }
 
-                    $saved_expected_usd = trim( (string) $order->get_meta( '_pelago_expected_usd_amount', true ) );
-                    $expected_usd_num   = null;
-                    if ( $saved_expected_usd !== '' ) {
-                        $expected_usd_num = pelago_parse_positive_decimal( $saved_expected_usd );
-                    } elseif ( strtoupper( trim( (string) $order->get_currency() ) ) === 'USD' ) {
-                        // Legacy pre-meta in-flight USD order fallback.
-                        $expected_usd_num = pelago_parse_positive_decimal( $order->get_total() );
-                    }
-
+                    $expected_usd_num = pelago_parse_positive_decimal( $matched_attempt['expected_usd'] ?? null );
                     if ( $expected_usd_num === null ) {
                         writeLog(
                             $this->testMode,
-                            'IPN rejected: missing expected USD amount for order verification',
-                            array( 'order_id' => $client_order_id )
+                            'IPN rejected: invalid expected_usd in matched attempt',
+                            array( 'order_id' => $client_order_id, 'merchantOrderId' => $merchant_order_id )
                         );
                         return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:expected amount unavailable' );
                     }
 
-                    $callback_amount = $arrOrderData['orderAmount'] ?? ( $arrOrderData['amount'] ?? null );
-                    if ( ! pelago_amounts_match_within_tolerance( $callback_amount, $expected_usd_num, 0.01 ) ) {
-                        writeLog(
-                            $this->testMode,
-                            'IPN rejected: callback amount mismatch',
-                            array(
-                                'order_id' => $client_order_id,
-                                'expected' => $expected_usd_num,
-                                'received' => $callback_amount,
-                            )
-                        );
-                        return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:amount mismatch' );
+                    // 4. B3: Strict status integer parsing + production Fiat & Crypto (USDT/USDC vs *-ROAM) contract verification.
+                    $orderStatusInt = pelago_parse_strict_int( $arrOrderData['orderStatus'] ?? null );
+                    if ( $orderStatusInt === null ) {
+                        return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:invalid orderStatus' );
                     }
 
-                    writeLog(
-                        $this->testMode,
-                        'IPN binding verification passed',
-                        array(
-                            'order_id'        => $client_order_id,
-                            'merchantOrderId' => $merchant_order_id,
-                            'orderStatus'     => $arrOrderData['orderStatus'] ?? null,
-                            'payStatus'       => $arrOrderData['payStatus'] ?? null,
-                        )
-                    );
+                    $hasOrderAmount = isset( $arrOrderData['orderAmount'] ) && trim( (string) $arrOrderData['orderAmount'] ) !== '';
+                    $rawCoinId      = isset( $arrOrderData['coinId'] ) && is_scalar( $arrOrderData['coinId'] )
+                        ? strtoupper( trim( (string) $arrOrderData['coinId'] ) )
+                        : '';
 
-                    // 5. Idempotency guard: never downgrade or re-settle already paid/completed/refunded orders.
+                    if ( $isFiatPayment ) {
+                        // Fiat notify contract: requires orderCurrency == 'USD' and orderAmount matching expected USD (<= 0.01).
+                        $fiatCurrency = isset( $arrOrderData['orderCurrency'] )
+                            ? strtoupper( trim( (string) $arrOrderData['orderCurrency'] ) )
+                            : '';
+                        if ( $fiatCurrency === '' ) {
+                            writeLog( $this->testMode, 'IPN rejected: missing orderCurrency in fiat callback', array( 'order_id' => $client_order_id ) );
+                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:currency missing' );
+                        }
+                        if ( $fiatCurrency !== 'USD' ) {
+                            writeLog(
+                                $this->testMode,
+                                'IPN rejected: fiat orderCurrency mismatch',
+                                array( 'order_id' => $client_order_id, 'received' => $fiatCurrency )
+                            );
+                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:currency mismatch' );
+                        }
+                        if ( ! $hasOrderAmount || ! pelago_amounts_match_within_tolerance( $arrOrderData['orderAmount'], $expected_usd_num, 0.01 ) ) {
+                            writeLog(
+                                $this->testMode,
+                                'IPN rejected: fiat orderAmount mismatch',
+                                array(
+                                    'order_id' => $client_order_id,
+                                    'expected' => $expected_usd_num,
+                                    'received' => $arrOrderData['orderAmount'] ?? null,
+                                )
+                            );
+                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:amount mismatch' );
+                        }
+                    } else {
+                        // Crypto notify contract:
+                        $payStatusInt = pelago_parse_strict_int( $arrOrderData['payStatus'] ?? null );
+                        if ( $payStatusInt === null ) {
+                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:invalid payStatus' );
+                        }
+
+                        // Optional orderAmount/orderCurrency present on newer crypto variants (e.g. orderCurrency="USD" or "USDC").
+                        if ( isset( $arrOrderData['orderCurrency'] ) && trim( (string) $arrOrderData['orderCurrency'] ) !== '' ) {
+                            $cryptoOrderCur = strtoupper( trim( (string) $arrOrderData['orderCurrency'] ) );
+                            if ( ! in_array( $cryptoOrderCur, array( 'USD', 'USDC', 'USDT' ), true ) ) {
+                                writeLog(
+                                    $this->testMode,
+                                    'IPN rejected: unsupported crypto orderCurrency',
+                                    array( 'order_id' => $client_order_id, 'received' => $cryptoOrderCur )
+                                );
+                                return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:currency mismatch' );
+                            }
+                        }
+                        if ( $hasOrderAmount && ! pelago_amounts_match_within_tolerance( $arrOrderData['orderAmount'], $expected_usd_num, 0.01 ) ) {
+                            writeLog(
+                                $this->testMode,
+                                'IPN rejected: crypto orderAmount mismatch',
+                                array(
+                                    'order_id' => $client_order_id,
+                                    'expected' => $expected_usd_num,
+                                    'received' => $arrOrderData['orderAmount'],
+                                )
+                            );
+                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:amount mismatch' );
+                        }
+
+                        $isCryptoSettlement = (
+                            ( $orderStatusInt === 1 && in_array( $payStatusInt, array( 2, 3 ), true ) ) ||
+                            ( $orderStatusInt === 11 && in_array( $payStatusInt, array( 2, 3 ), true ) )
+                        );
+
+                        if ( $rawCoinId === '' ) {
+                            // Unselected-coin cashier timeout/cancel in production sends coinId=null, amount="0".
+                            // Never allow settlement without a selected coinId!
+                            if ( $isCryptoSettlement || $orderStatusInt === 1 || $orderStatusInt === 11 ) {
+                                writeLog( $this->testMode, 'IPN rejected: crypto success callback missing coinId', array( 'order_id' => $client_order_id ) );
+                                return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:missing coinId' );
+                            }
+                        } elseif ( pelago_is_usd_stablecoin_id( $rawCoinId ) ) {
+                            // 1:1 USD stablecoin (USDT-*, USDC-*, *-USDT, *-USDC): `amount` is in USD equivalent.
+                            if ( ! $hasOrderAmount && ! pelago_amounts_match_within_tolerance( $arrOrderData['amount'] ?? null, $expected_usd_num, 0.01 ) ) {
+                                writeLog(
+                                    $this->testMode,
+                                    'IPN rejected: stablecoin amount mismatch against expected USD',
+                                    array(
+                                        'order_id' => $client_order_id,
+                                        'coinId'   => $rawCoinId,
+                                        'expected' => $expected_usd_num,
+                                        'received' => $arrOrderData['amount'] ?? null,
+                                    )
+                                );
+                                return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:amount mismatch' );
+                            }
+
+                            if ( $isCryptoSettlement ) {
+                                $stableAmountNum = pelago_parse_positive_decimal( $arrOrderData['amount'] ?? null );
+                                if ( $stableAmountNum === null ) {
+                                    return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:amount mismatch' );
+                                }
+                                if ( isset( $arrOrderData['paidAmount'] ) && trim( (string) $arrOrderData['paidAmount'] ) !== '' ) {
+                                    $paidNum = pelago_parse_positive_decimal( $arrOrderData['paidAmount'] );
+                                    if ( $paidNum === null || round( $paidNum - $stableAmountNum, 6 ) < -0.01 ) {
+                                        writeLog(
+                                            $this->testMode,
+                                            'IPN rejected: stablecoin paidAmount below order amount',
+                                            array(
+                                                'order_id'   => $client_order_id,
+                                                'amount'     => $stableAmountNum,
+                                                'paidAmount' => $arrOrderData['paidAmount'],
+                                            )
+                                        );
+                                        return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:paidAmount insufficient' );
+                                    }
+                                }
+                            }
+                        } else {
+                            // Non-stablecoin token (e.g. BINANCE-ROAM, BSC-ROAM, SOLANA-ROAM):
+                            // `amount` is denominated in token units; USD binding is guaranteed by signed merchantOrderId attempt.
+                            $tokenAmountNum = pelago_parse_positive_decimal( $arrOrderData['amount'] ?? null );
+                            if ( $tokenAmountNum === null ) {
+                                writeLog(
+                                    $this->testMode,
+                                    'IPN rejected: invalid non-stablecoin token amount',
+                                    array( 'order_id' => $client_order_id, 'coinId' => $rawCoinId )
+                                );
+                                return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:amount mismatch' );
+                            }
+
+                            if ( $orderStatusInt === 1 && in_array( $payStatusInt, array( 2, 3 ), true ) ) {
+                                // Direct token settlement (orderStatus=1): paidAmount is in token units and must cover amount.
+                                $paidTokenNum = pelago_parse_positive_decimal( $arrOrderData['paidAmount'] ?? null );
+                                if ( $paidTokenNum === null || round( $paidTokenNum - $tokenAmountNum, 8 ) < -1e-8 ) {
+                                    writeLog(
+                                        $this->testMode,
+                                        'IPN rejected: token paidAmount below required token amount',
+                                        array(
+                                            'order_id'   => $client_order_id,
+                                            'coinId'     => $rawCoinId,
+                                            'amount'     => $arrOrderData['amount'] ?? null,
+                                            'paidAmount' => $arrOrderData['paidAmount'] ?? null,
+                                        )
+                                    );
+                                    return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:paidAmount insufficient' );
+                                }
+                            } elseif ( $orderStatusInt === 11 && in_array( $payStatusInt, array( 2, 3 ), true ) ) {
+                                // Exchange settlement (orderStatus=11, e.g. BINANCE-ROAM auto-convert):
+                                // production callbacks carry converted USD settlement in paidAmount (e.g. "0.100705" for $0.10 order).
+                                $settledUsdNum = pelago_parse_positive_decimal( $arrOrderData['paidAmount'] ?? null );
+                                if ( $settledUsdNum === null || round( $settledUsdNum - $expected_usd_num, 6 ) < -0.01 ) {
+                                    writeLog(
+                                        $this->testMode,
+                                        'IPN rejected: exchange-settled paidAmount below expected USD',
+                                        array(
+                                            'order_id'    => $client_order_id,
+                                            'coinId'      => $rawCoinId,
+                                            'expectedUsd' => $expected_usd_num,
+                                            'paidAmount'  => $arrOrderData['paidAmount'] ?? null,
+                                        )
+                                    );
+                                    return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:paidAmount insufficient' );
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. Atomic post-lock idempotency & single-settlement guard:
                     $current_status = strtolower( trim( (string) $order->get_status() ) );
+                    $settled_moid   = trim( (string) $order->get_meta( '_pelago_settled_merchant_order_id', true ) );
                     $already_paid   = ( method_exists( $order, 'is_paid' ) && $order->is_paid() )
-                        || in_array( $current_status, array( 'processing', 'completed', 'refunded' ), true );
+                        || in_array( $current_status, array( 'processing', 'completed', 'refunded' ), true )
+                        || $settled_moid !== '';
+
+                    $isIncomingSuccess = $isFiatPayment
+                        ? ( $orderStatusInt === 2 )
+                        : ( in_array( $orderStatusInt, array( 1, 11 ), true ) && in_array( (int) ( pelago_parse_strict_int( $arrOrderData['payStatus'] ?? null ) ?? -1 ), array( 2, 3 ), true ) );
 
                     if ( $already_paid ) {
+                        // If a DIFFERENT payment attempt was also paid on the same WooCommerce order, log explicit warning for refund/reconciliation and never double-settle!
+                        if ( $isIncomingSuccess && $settled_moid !== '' && ! hash_equals( $settled_moid, $merchant_order_id ) ) {
+                            $dupFlagKey = '_pelago_dup_paid_' . md5( $merchant_order_id );
+                            if ( trim( (string) $order->get_meta( $dupFlagKey, true ) ) === '' ) {
+                                $order->update_meta_data( $dupFlagKey, $merchant_order_id );
+                                $order->add_order_note(
+                                    'PelagoPay duplicate paid attempt ignored (order already settled by ' . $settled_moid . '; duplicate attempt: ' . $merchant_order_id . ').'
+                                );
+                                $order->save();
+                            }
+                            writeLog(
+                                $this->testMode,
+                                'Duplicate paid attempt ignored on already settled order',
+                                array(
+                                    'order_id'          => $client_order_id,
+                                    'settled_attempt'   => $settled_moid,
+                                    'duplicate_attempt' => $merchant_order_id,
+                                )
+                            );
+                        }
                         return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                     }
+
+                    // If this order has multiple attempts, a timeout/cancel on an OLD attempt must NOT mark the whole order failed/cancelled while a newer attempt is active.
+                    $attemptKeys   = array_keys( $attempts );
+                    $latestAttempt = ! empty( $attemptKeys ) ? (string) end( $attemptKeys ) : $merchant_order_id;
+                    $isStaleNonSuccessAttempt = ( ! $isIncomingSuccess && count( $attemptKeys ) > 1 && ! hash_equals( $latestAttempt, $merchant_order_id ) );
 
                     // Deduplicate identical repeated non-terminal webhook deliveries.
                     $event_fingerprint = hash(
@@ -739,19 +1161,20 @@ function pelago_payment_init() {
                             array(
                                 $merchant_order_id,
                                 $isFiatPayment ? 'fiat' : 'crypto',
-                                (string) ( $arrOrderData['orderStatus'] ?? '' ),
+                                (string) $orderStatusInt,
                                 (string) ( $arrOrderData['payStatus'] ?? '' ),
                             )
                         )
                     );
-                    $last_fingerprint  = (string) $order->get_meta( '_pelago_last_ipn_hash', true );
+                    $last_fingerprint = (string) $order->get_meta( '_pelago_last_ipn_hash', true );
                     if ( $last_fingerprint !== '' && hash_equals( $last_fingerprint, $event_fingerprint ) ) {
                         return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                     }
 
-                    // Lock legacy order to first verified merchantOrderId.
-                    if ( $saved_merchant_order_id === '' ) {
-                        $order->update_meta_data( '_pelago_merchant_order_id', $merchant_order_id );
+                    // Register legacy USD order into _pelago_payment_attempts on first verified callback.
+                    if ( $is_legacy_order ) {
+                        $attempts[ $merchant_order_id ] = $matched_attempt;
+                        $this->save_order_payment_attempts( $order, $attempts );
                     }
 
                     $pelago_tx_id = '';
@@ -762,144 +1185,144 @@ function pelago_payment_init() {
                     }
 
                     if ( $isFiatPayment ) {
-                        if ( ! isset( $arrOrderData['orderStatus'] ) || ! is_numeric( $arrOrderData['orderStatus'] ) ) {
-                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:invalid orderStatus' );
-                        }
-                        // Fiat payment orderStatus: 0=Created, 1=Pending, 2=Success, 3=Timeout, 4=Cancelled.
-                        $fiatStatus = (int) $arrOrderData['orderStatus'];
-                        switch ( $fiatStatus ) {
+                        // Official Pelago Fiat orderStatus: 0=CREATE, 1=PENDING, 2=SUCCESS, 3=TIMEOUT, 4=FAILED.
+                        switch ( $orderStatusInt ) {
                             case 2:
                                 if ( $pelago_tx_id !== '' && method_exists( $order, 'set_transaction_id' ) ) {
                                     $order->set_transaction_id( $pelago_tx_id );
                                 }
+                                if ( isset( $attempts[ $merchant_order_id ] ) ) {
+                                    $attempts[ $merchant_order_id ]['state'] = 'settled';
+                                    $this->save_order_payment_attempts( $order, $attempts );
+                                }
+                                $order->update_meta_data( '_pelago_settled_merchant_order_id', $merchant_order_id );
+                                $order->update_meta_data( '_pelago_merchant_order_id', $merchant_order_id );
                                 $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
                                 $order->update_status( 'processing', 'Fiat payment successful.' );
                                 $order->save();
                                 return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                             case 3:
                                 $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                                if ( $current_status !== 'failed' ) {
+                                if ( $isStaleNonSuccessAttempt ) {
+                                    $order->add_order_note( 'Previous Fiat payment attempt ' . $merchant_order_id . ' timed out.' );
+                                } elseif ( $current_status !== 'failed' ) {
                                     $order->update_status( 'failed', 'Fiat payment timeout.' );
                                 }
                                 $order->save();
                                 return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                             case 4:
                                 $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                                if ( $current_status !== 'cancelled' ) {
-                                    $order->update_status( 'cancelled', 'Fiat payment cancelled.' );
+                                if ( $isStaleNonSuccessAttempt ) {
+                                    $order->add_order_note( 'Previous Fiat payment attempt ' . $merchant_order_id . ' failed.' );
+                                } elseif ( $current_status !== 'failed' ) {
+                                    $order->update_status( 'failed', 'Fiat payment failed.' );
                                 }
                                 $order->save();
                                 return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                             case 0:
                             case 1:
                                 $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                                $order->add_order_note( 'Fiat payment pending (status: ' . $fiatStatus . ').' );
+                                $order->add_order_note( 'Fiat payment pending (status: ' . $orderStatusInt . ').' );
                                 $order->save();
                                 return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                             default:
-                                $order->add_order_note( 'PelagoPay Fiat Gateway Error: unknown status ' . $fiatStatus );
+                                $order->add_order_note( 'PelagoPay Fiat Gateway Error: unknown status ' . $orderStatusInt );
+                                $order->save();
                                 return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:PelagoPay Fiat Gateway Error' );
                         }
                     }
 
-                    // Crypto payment orderStatus: 0=Pending, 1=Success, 2=Timeout, 3=Cancelled, 4=Failed, 10=Exchange Pending, 11=Exchange Success, 12=Exchange Failed.
-                    if ( ! isset( $arrOrderData['orderStatus'] ) || ! is_numeric( $arrOrderData['orderStatus'] ) ) {
-                        return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:invalid orderStatus' );
-                    }
-                    $cryptoStatus = (int) $arrOrderData['orderStatus'];
+                    // Crypto payment orderStatus:
+                    // 0=Pending, 1=Success, 2=Timeout, 3=Cancelled, 4=Failed/Refund,
+                    // 10=Exchange Pending, 11=Exchange Success, 12=Exchange Failed.
+                    $payStatusInt = (int) pelago_parse_strict_int( $arrOrderData['payStatus'] );
 
-                    if ( $cryptoStatus !== 1 ) {
-                        if ( $cryptoStatus === 2 || $cryptoStatus === 12 ) {
+                    if ( ! in_array( $orderStatusInt, array( 1, 11 ), true ) ) {
+                        if ( $orderStatusInt === 2 || $orderStatusInt === 12 ) {
                             $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                            if ( $current_status !== 'failed' ) {
-                                $order->update_status( 'failed', 'Order is timeout.' );
+                            if ( $isStaleNonSuccessAttempt ) {
+                                $order->add_order_note( 'Previous Crypto payment attempt ' . $merchant_order_id . ' timed out/exchange failed.' );
+                            } elseif ( $current_status !== 'failed' ) {
+                                $note = ( $orderStatusInt === 12 ) ? 'Order exchange failed.' : 'Order is timeout.';
+                                $order->update_status( 'failed', $note );
                             }
                             $order->save();
                             return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                         }
-                        if ( $cryptoStatus === 3 ) {
+                        if ( $orderStatusInt === 3 ) {
                             $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                            if ( $current_status !== 'cancelled' ) {
+                            if ( $isStaleNonSuccessAttempt ) {
+                                $order->add_order_note( 'Previous Crypto payment attempt ' . $merchant_order_id . ' cancelled.' );
+                            } elseif ( $current_status !== 'cancelled' ) {
                                 $order->update_status( 'cancelled', 'Order is cancelled.' );
                             }
                             $order->save();
                             return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                         }
-                        if ( $cryptoStatus === 4 ) {
+                        if ( $orderStatusInt === 4 ) {
                             $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                            $order->add_order_note( 'Order is refund.' );
+                            if ( $isStaleNonSuccessAttempt ) {
+                                $order->add_order_note( 'Previous Crypto payment attempt ' . $merchant_order_id . ' failed.' );
+                            } elseif ( $current_status !== 'failed' ) {
+                                $order->update_status( 'failed', 'Order payment failed.' );
+                            }
                             $order->save();
                             return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                         }
-                        if ( $cryptoStatus === 0 || $cryptoStatus === 10 ) {
+                        if ( $orderStatusInt === 0 || $orderStatusInt === 10 ) {
                             $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                            $order->add_order_note( 'Crypto payment pending (status: ' . $cryptoStatus . ').' );
+                            $pendingNote = ( $orderStatusInt === 10 )
+                                ? 'Crypto exchange pending (status: 10).'
+                                : 'Crypto payment pending (status: 0).';
+                            $order->add_order_note( $pendingNote );
                             $order->save();
                             return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                         }
 
-                        $order->add_order_note( 'PelagoPay PaymentGateWay Error : please contact the provider !' );
+                        $order->add_order_note( 'PelagoPay PaymentGateWay Error : unknown orderStatus ' . $orderStatusInt );
+                        $order->save();
                         return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:PelagoPay PaymentGateWay Error' );
                     }
 
-                    $payStatus = isset( $arrOrderData['payStatus'] ) && is_numeric( $arrOrderData['payStatus'] )
-                        ? (int) $arrOrderData['payStatus']
-                        : -1;
-
-                    // When marking paid, also verify paidAmount (if provided) covers expected USD within 0.01 tolerance.
-                    if ( in_array( $payStatus, array( 2, 3 ), true ) && isset( $arrOrderData['paidAmount'] ) && trim( (string) $arrOrderData['paidAmount'] ) !== '' ) {
-                        $paid_num = pelago_parse_positive_decimal( $arrOrderData['paidAmount'] );
-                        if ( $paid_num === null || round( $paid_num - $expected_usd_num, 6 ) < -0.01 ) {
-                            writeLog(
-                                $this->testMode,
-                                'IPN rejected: paidAmount below expected USD amount',
-                                array(
-                                    'order_id'   => $client_order_id,
-                                    'expected'   => $expected_usd_num,
-                                    'paidAmount' => $arrOrderData['paidAmount'],
-                                )
-                            );
-                            return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:paidAmount insufficient' );
-                        }
-                    }
-
-                    if ( $payStatus === 2 ) {
+                    // orderStatus is 1 (Success) or 11 (Exchange Success): evaluate payStatus strictly.
+                    if ( $payStatusInt === 2 || $payStatusInt === 3 ) {
                         if ( $pelago_tx_id !== '' && method_exists( $order, 'set_transaction_id' ) ) {
                             $order->set_transaction_id( $pelago_tx_id );
                         }
-                        $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                        $order->update_status( 'processing', 'Order has been paid.' );
-                        $order->save();
-                        return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
-                    }
-                    if ( $payStatus === 3 ) {
-                        if ( $pelago_tx_id !== '' && method_exists( $order, 'set_transaction_id' ) ) {
-                            $order->set_transaction_id( $pelago_tx_id );
+                        if ( isset( $attempts[ $merchant_order_id ] ) ) {
+                            $attempts[ $merchant_order_id ]['state'] = 'settled';
+                            $this->save_order_payment_attempts( $order, $attempts );
                         }
+                        $order->update_meta_data( '_pelago_settled_merchant_order_id', $merchant_order_id );
+                        $order->update_meta_data( '_pelago_merchant_order_id', $merchant_order_id );
                         $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                        $order->update_status( 'processing', 'Order has been paid(over pay).' );
+                        $paidNote = ( $payStatusInt === 3 )
+                            ? 'Order has been paid(over pay).'
+                            : 'Order has been paid.';
+                        $order->update_status( 'processing', $paidNote );
                         $order->save();
                         return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                     }
-                    if ( $payStatus === 1 ) {
+                    if ( $payStatusInt === 1 ) {
                         $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                        if ( $current_status !== 'failed' ) {
+                        if ( $isStaleNonSuccessAttempt ) {
+                            $order->add_order_note( 'Previous Crypto payment attempt ' . $merchant_order_id . ' partially paid.' );
+                        } elseif ( $current_status !== 'failed' ) {
                             $order->update_status( 'failed', 'Order is failed(not enough payment).' );
                         }
                         $order->save();
                         return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                     }
-                    if ( $payStatus === 0 ) {
+                    if ( $payStatusInt === 0 ) {
                         $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
                         $order->add_order_note( 'Not Paid !' );
                         $order->save();
                         return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                     }
 
-                    $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
-                    $order->update_status( 'pending', 'Order has been paid(waiting).' );
+                    $order->add_order_note( 'PelagoPay PaymentGateWay Error : unknown payStatus ' . $payStatusInt );
                     $order->save();
-                    return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
+                    return array( 'ok' => false, 'http_code' => 400, 'body' => 'failed:invalid payStatus' );
                 } catch ( \Throwable $e ) {
                     writeLog(
                         $this->testMode,
@@ -913,6 +1336,10 @@ function pelago_payment_init() {
                         $order->add_order_note( 'Something went wrong, please contact the merchant for handling(60041)!' );
                     }
                     return array( 'ok' => false, 'http_code' => 500, 'body' => 'failed:internal error' );
+                } finally {
+                    if ( $lock_acquired && $client_order_id > 0 ) {
+                        $this->release_order_mutex( $client_order_id );
+                    }
                 }
             }
 

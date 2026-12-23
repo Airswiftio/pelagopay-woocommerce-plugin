@@ -13,6 +13,11 @@ if ( ! defined( 'PELAGO_HTTP_TIMEOUT' ) ) {
     define( 'PELAGO_HTTP_TIMEOUT', 15 );
 }
 
+if ( ! defined( 'PELAGO_CURRENCY_HTTP_TIMEOUT' ) ) {
+    // Allow slightly longer budget (20s) than upstream Go pgpay multi-provider total fetch window (15s).
+    define( 'PELAGO_CURRENCY_HTTP_TIMEOUT', 20 );
+}
+
 if ( ! function_exists( 'to_utf8' ) ) {
     /**
      * Safely normalize string or array of strings to UTF-8 (PHP 8.3 compatible).
@@ -308,6 +313,63 @@ if ( ! function_exists( 'pelago_parse_positive_decimal' ) ) {
     }
 }
 
+if ( ! function_exists( 'pelago_parse_strict_int' ) ) {
+    /**
+     * Parse strict integer or integer string (rejects floats, decimal strings like "1.9", booleans, arrays).
+     *
+     * @param mixed $value Candidate integer value.
+     * @return int|null
+     */
+    function pelago_parse_strict_int( $value ): ?int {
+        if ( is_int( $value ) ) {
+            return $value;
+        }
+        if ( is_string( $value ) ) {
+            $trimmed = trim( $value );
+            if ( preg_match( '/^-?\d+$/', $trimmed ) ) {
+                return (int) $trimmed;
+            }
+        }
+        return null;
+    }
+}
+
+if ( ! function_exists( 'pelago_is_usd_stablecoin_id' ) ) {
+    /**
+     * Check whether a Pelago crypto coinId is 1:1 USD-pegged stablecoin (e.g. USDT-TRC20, ETHEREUM-USDC).
+     *
+     * @param string $coinId Normalized uppercase coinId.
+     * @return bool
+     */
+    function pelago_is_usd_stablecoin_id( string $coinId ): bool {
+        return preg_match( '/(?:^|[-_])(?:USDT|USDC)(?:$|[-_])/i', trim( $coinId ) ) === 1;
+    }
+}
+
+if ( ! function_exists( 'pelago_register_runtime_secret' ) ) {
+    /**
+     * Register active runtime secret values so free-text log messages can scrub accidental upstream echoes.
+     *
+     * @param mixed $secret Secret string.
+     * @return void
+     */
+    function pelago_register_runtime_secret( $secret ): void {
+        if ( ! is_string( $secret ) ) {
+            return;
+        }
+        $trimmed = trim( $secret );
+        if ( strlen( $trimmed ) < 8 ) {
+            return;
+        }
+        if ( ! isset( $GLOBALS['__pelago_runtime_secrets'] ) || ! is_array( $GLOBALS['__pelago_runtime_secrets'] ) ) {
+            $GLOBALS['__pelago_runtime_secrets'] = array();
+        }
+        if ( ! in_array( $trimmed, $GLOBALS['__pelago_runtime_secrets'], true ) ) {
+            $GLOBALS['__pelago_runtime_secrets'][] = $trimmed;
+        }
+    }
+}
+
 if ( ! function_exists( 'pelago_amounts_match_within_tolerance' ) ) {
     /**
      * Compare callback amount and expected USD amount within tolerance (default <= 0.01).
@@ -348,7 +410,7 @@ if ( ! function_exists( 'pelago_is_sensitive_log_key' ) ) {
 
 if ( ! function_exists( 'pelago_sanitize_log_string' ) ) {
     /**
-     * Redact PEM blocks, URL tokens/keys, and oversized raw blobs from log strings.
+     * Redact runtime secrets, PEM blocks, header/URL tokens, and oversized blobs from log strings.
      *
      * @param string $text Raw log string.
      * @return string
@@ -357,22 +419,39 @@ if ( ! function_exists( 'pelago_sanitize_log_string' ) ) {
         if ( $text === '' ) {
             return '';
         }
-        $sanitized = preg_replace(
+        $sanitized = $text;
+        if ( ! empty( $GLOBALS['__pelago_runtime_secrets'] ) && is_array( $GLOBALS['__pelago_runtime_secrets'] ) ) {
+            foreach ( $GLOBALS['__pelago_runtime_secrets'] as $secretVal ) {
+                if ( is_string( $secretVal ) && $secretVal !== '' && strpos( $sanitized, $secretVal ) !== false ) {
+                    $sanitized = str_replace( $secretVal, '[REDACTED_SECRET]', $sanitized );
+                }
+            }
+        }
+        $replaced = preg_replace(
             '/-----BEGIN [^-]+-----.*?-----END [^-]+-----/s',
             '[REDACTED_PEM]',
-            $text
+            $sanitized
         );
-        if ( ! is_string( $sanitized ) ) {
-            $sanitized = $text;
+        if ( is_string( $replaced ) ) {
+            $sanitized = $replaced;
         }
-        $sanitized = preg_replace(
+        $replaced = preg_replace(
             '/([?&](?:token|access_token|appKey|app_key|api_key|apikey|key|secret|signature|sign)=)[^&\s#"\']+/i',
             '$1[REDACTED]',
             $sanitized
         );
-        if ( ! is_string( $sanitized ) ) {
+        if ( is_string( $replaced ) ) {
+            $sanitized = $replaced;
+        }
+        $replaced = preg_replace(
+            '/((?:X-App-Key|Merchant-App-Key|X-Pgpay-Token|Authorization|appKey|api_key|apikey|secret|token|signature)\s*[:=]\s*)(?:Bearer\s+)?[^\s,;}"\']+/i',
+            '$1[REDACTED]',
+            $sanitized
+        );
+        if ( ! is_string( $replaced ) ) {
             return '[REDACTED]';
         }
+        $sanitized = $replaced;
         if ( strlen( $sanitized ) > 512 ) {
             $sanitized = substr( $sanitized, 0, 512 ) . '...[TRUNCATED]';
         }
@@ -604,7 +683,7 @@ if ( ! function_exists( 'chttp' ) ) {
         if ( $d['time'] !== '' && is_numeric( $d['time'] ) ) {
             $parsedTimeout = (int) $d['time'];
             if ( $parsedTimeout > 0 ) {
-                $execTimeout = min( $parsedTimeout, PELAGO_HTTP_TIMEOUT );
+                $execTimeout = min( $parsedTimeout, 30 );
             }
         }
         pelago_apply_strict_curl_tls( $ch, PELAGO_HTTP_CONNECT_TIMEOUT, $execTimeout );
