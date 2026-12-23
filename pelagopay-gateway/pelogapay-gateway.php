@@ -234,7 +234,8 @@ function pelago_payment_init() {
                     $acquired = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lockName, $timeoutSeconds ) );
                     return (string) $acquired === '1';
                 }
-                return true;
+                // Fail-closed if WordPress database connection is unavailable so concurrent writes never bypass mutual exclusion.
+                return false;
             }
 
             /**
@@ -318,8 +319,27 @@ function pelago_payment_init() {
             }
 
             /**
-             * Persist payment attempts map (stored as JSON string for consistent WP postmeta / HPOS / test stub behavior),
-             * keeping up to MAX_STORED_ATTEMPTS entries while never evicting a settled attempt.
+             * Determine whether an attempt record has reached a confirmed non-settleable terminal failure/timeout/cancel state.
+             *
+             * @param array $attempt Attempt metadata array.
+             * @return bool
+             */
+            protected function is_terminal_failed_attempt( array $attempt ): bool {
+                if ( ! empty( $attempt['terminal'] ) ) {
+                    return true;
+                }
+                $state = isset( $attempt['state'] ) ? strtolower( trim( (string) $attempt['state'] ) ) : '';
+                return in_array(
+                    $state,
+                    array( 'create_failed', 'timeout', 'cancelled', 'failed', 'exchange_failed' ),
+                    true
+                );
+            }
+
+            /**
+             * Persist payment attempts map (stored as JSON string for consistent WP postmeta / HPOS / test stub behavior).
+             * ONLY prunes oldest confirmed-terminal (`terminal === true`) entries when count exceeds MAX_STORED_ATTEMPTS;
+             * NEVER evicts active/pending or settled attempts!
              *
              * @param object $order    WooCommerce order instance.
              * @param array  $attempts Map of merchantOrderId => attempt metadata.
@@ -328,14 +348,17 @@ function pelago_payment_init() {
             protected function save_order_payment_attempts( $order, array $attempts ): void {
                 if ( count( $attempts ) > self::MAX_STORED_ATTEMPTS ) {
                     $settledMoid = trim( (string) $order->get_meta( '_pelago_settled_merchant_order_id', true ) );
-                    $settledData = ( $settledMoid !== '' && isset( $attempts[ $settledMoid ] ) )
-                        ? $attempts[ $settledMoid ]
-                        : null;
-
-                    $attempts = array_slice( $attempts, -self::MAX_STORED_ATTEMPTS, null, true );
-                    if ( $settledData !== null && ! isset( $attempts[ $settledMoid ] ) ) {
-                        $attempts                 = array_slice( $attempts, -( self::MAX_STORED_ATTEMPTS - 1 ), null, true );
-                        $attempts[ $settledMoid ] = $settledData;
+                    foreach ( array_keys( $attempts ) as $moid ) {
+                        if ( count( $attempts ) <= self::MAX_STORED_ATTEMPTS ) {
+                            break;
+                        }
+                        if ( $settledMoid !== '' && hash_equals( $settledMoid, (string) $moid ) ) {
+                            continue;
+                        }
+                        $info = $attempts[ $moid ];
+                        if ( is_array( $info ) && ( ( $info['state'] ?? '' ) !== 'settled' ) && $this->is_terminal_failed_attempt( $info ) ) {
+                            unset( $attempts[ $moid ] );
+                        }
                     }
                 }
 
@@ -344,6 +367,37 @@ function pelago_payment_init() {
                     : json_encode( $attempts, JSON_UNESCAPED_SLASHES );
 
                 $order->update_meta_data( '_pelago_payment_attempts', is_string( $encoded ) ? $encoded : '{}' );
+            }
+
+            /**
+             * Mark a specific attempt as confirmed-terminal (`terminal = true`) inside the order mutex.
+             *
+             * @param int    $orderId         WooCommerce order ID.
+             * @param string $merchantOrderId Attempt identifier.
+             * @param string $terminalState   Terminal reason (e.g. create_failed, invalid_redirect).
+             * @return void
+             */
+            protected function mark_attempt_terminal_under_mutex( int $orderId, string $merchantOrderId, string $terminalState ): void {
+                if ( $merchantOrderId === '' || ! $this->acquire_order_mutex( $orderId, 10 ) ) {
+                    return;
+                }
+                try {
+                    $freshOrder = $this->reload_order_fresh( $orderId );
+                    if ( ! is_object( $freshOrder ) ) {
+                        return;
+                    }
+                    $attempts = $this->get_order_payment_attempts( $freshOrder );
+                    if ( isset( $attempts[ $merchantOrderId ] ) && is_array( $attempts[ $merchantOrderId ] ) ) {
+                        if ( ( $attempts[ $merchantOrderId ]['state'] ?? '' ) !== 'settled' ) {
+                            $attempts[ $merchantOrderId ]['state']    = $terminalState;
+                            $attempts[ $merchantOrderId ]['terminal'] = true;
+                            $this->save_order_payment_attempts( $freshOrder, $attempts );
+                            $freshOrder->save();
+                        }
+                    }
+                } finally {
+                    $this->release_order_mutex( $orderId );
+                }
             }
 
             /**
@@ -519,13 +573,39 @@ function pelago_payment_init() {
                             return array( 'result' => 'failure' );
                         }
 
-                        $attempts                         = $this->get_order_payment_attempts( $order );
-                        $merchant_order_id                = $this->generate_unique_merchant_order_id( $numeric_order_id, $attempts );
-                        $attempts[ $merchant_order_id ]   = array(
+                        $attempts    = $this->get_order_payment_attempts( $order );
+                        $activeCount = 0;
+                        foreach ( $attempts as $existingInfo ) {
+                            if ( is_array( $existingInfo ) && ! $this->is_terminal_failed_attempt( $existingInfo ) ) {
+                                $activeCount++;
+                            }
+                        }
+
+                        if ( $activeCount >= self::MAX_STORED_ATTEMPTS ) {
+                            $order->add_order_note( 'PelagoPay checkout blocked: maximum active payment attempts (' . self::MAX_STORED_ATTEMPTS . ') reached.' );
+                            $order->save();
+                            writeLog(
+                                $this->testMode,
+                                'Rejected new checkout attempt: maximum active attempts reached',
+                                array(
+                                    'order_id'        => $numeric_order_id,
+                                    'active_attempts' => $activeCount,
+                                )
+                            );
+                            wc_add_notice(
+                                'Too many pending payment sessions for this order. Please complete your existing payment link or place a new order.',
+                                'error'
+                            );
+                            return array( 'result' => 'failure' );
+                        }
+
+                        $merchant_order_id              = $this->generate_unique_merchant_order_id( $numeric_order_id, $attempts );
+                        $attempts[ $merchant_order_id ] = array(
                             'expected_usd' => $expected_usd,
                             'currency'     => 'USD',
                             'created_at'   => time(),
                             'state'        => 'initiated',
+                            'terminal'     => false,
                         );
                         $this->save_order_payment_attempts( $order, $attempts );
                         $order->update_meta_data( '_pelago_expected_currency', 'USD' );
@@ -575,6 +655,11 @@ function pelago_payment_init() {
 
                     if ( ! is_array( $php_result ) || ! isset( $php_result['code'] ) || $php_result['code'] !== 0 ) {
                         $upstream_code = is_array( $php_result ) && isset( $php_result['code'] ) ? $php_result['code'] : null;
+                        // Only mark confirmed terminal when Pelago explicitly returned a JSON rejection code (code !== 0);
+                        // if transport returned false/timeout ($php_result === null), keep attempt active in case upstream created it!
+                        if ( is_array( $php_result ) && isset( $php_result['code'] ) ) {
+                            $this->mark_attempt_terminal_under_mutex( $numeric_order_id, $merchant_order_id, 'create_failed' );
+                        }
                         $order->add_order_note( 'PelagoPay create order failed.' );
                         writeLog(
                             $this->testMode,
@@ -1148,10 +1233,15 @@ function pelago_payment_init() {
                         return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                     }
 
-                    // If this order has multiple attempts, a timeout/cancel on an OLD attempt must NOT mark the whole order failed/cancelled while a newer attempt is active.
-                    $attemptKeys   = array_keys( $attempts );
-                    $latestAttempt = ! empty( $attemptKeys ) ? (string) end( $attemptKeys ) : $merchant_order_id;
-                    $isStaleNonSuccessAttempt = ( ! $isIncomingSuccess && count( $attemptKeys ) > 1 && ! hash_equals( $latestAttempt, $merchant_order_id ) );
+                    // If this order still has at least one OTHER non-terminal active attempt, a timeout/cancel/fail on THIS attempt must NOT mark the whole order failed/cancelled.
+                    $hasOtherActiveAttempt = false;
+                    foreach ( $attempts as $candMoid => $candInfo ) {
+                        if ( ! hash_equals( (string) $candMoid, $merchant_order_id ) && is_array( $candInfo ) && ! $this->is_terminal_failed_attempt( $candInfo ) ) {
+                            $hasOtherActiveAttempt = true;
+                            break;
+                        }
+                    }
+                    $isStaleNonSuccessAttempt = ( ! $isIncomingSuccess && $hasOtherActiveAttempt );
 
                     // Deduplicate identical repeated non-terminal webhook deliveries.
                     $event_fingerprint = hash(
@@ -1192,7 +1282,8 @@ function pelago_payment_init() {
                                     $order->set_transaction_id( $pelago_tx_id );
                                 }
                                 if ( isset( $attempts[ $merchant_order_id ] ) ) {
-                                    $attempts[ $merchant_order_id ]['state'] = 'settled';
+                                    $attempts[ $merchant_order_id ]['state']    = 'settled';
+                                    $attempts[ $merchant_order_id ]['terminal'] = false;
                                     $this->save_order_payment_attempts( $order, $attempts );
                                 }
                                 $order->update_meta_data( '_pelago_settled_merchant_order_id', $merchant_order_id );
@@ -1202,6 +1293,11 @@ function pelago_payment_init() {
                                 $order->save();
                                 return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                             case 3:
+                                if ( isset( $attempts[ $merchant_order_id ] ) ) {
+                                    $attempts[ $merchant_order_id ]['state']    = 'timeout';
+                                    $attempts[ $merchant_order_id ]['terminal'] = true;
+                                    $this->save_order_payment_attempts( $order, $attempts );
+                                }
                                 $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
                                 if ( $isStaleNonSuccessAttempt ) {
                                     $order->add_order_note( 'Previous Fiat payment attempt ' . $merchant_order_id . ' timed out.' );
@@ -1211,6 +1307,11 @@ function pelago_payment_init() {
                                 $order->save();
                                 return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                             case 4:
+                                if ( isset( $attempts[ $merchant_order_id ] ) ) {
+                                    $attempts[ $merchant_order_id ]['state']    = 'failed';
+                                    $attempts[ $merchant_order_id ]['terminal'] = true;
+                                    $this->save_order_payment_attempts( $order, $attempts );
+                                }
                                 $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
                                 if ( $isStaleNonSuccessAttempt ) {
                                     $order->add_order_note( 'Previous Fiat payment attempt ' . $merchant_order_id . ' failed.' );
@@ -1239,6 +1340,11 @@ function pelago_payment_init() {
 
                     if ( ! in_array( $orderStatusInt, array( 1, 11 ), true ) ) {
                         if ( $orderStatusInt === 2 || $orderStatusInt === 12 ) {
+                            if ( isset( $attempts[ $merchant_order_id ] ) ) {
+                                $attempts[ $merchant_order_id ]['state']    = ( $orderStatusInt === 12 ) ? 'exchange_failed' : 'timeout';
+                                $attempts[ $merchant_order_id ]['terminal'] = true;
+                                $this->save_order_payment_attempts( $order, $attempts );
+                            }
                             $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
                             if ( $isStaleNonSuccessAttempt ) {
                                 $order->add_order_note( 'Previous Crypto payment attempt ' . $merchant_order_id . ' timed out/exchange failed.' );
@@ -1250,6 +1356,11 @@ function pelago_payment_init() {
                             return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                         }
                         if ( $orderStatusInt === 3 ) {
+                            if ( isset( $attempts[ $merchant_order_id ] ) ) {
+                                $attempts[ $merchant_order_id ]['state']    = 'cancelled';
+                                $attempts[ $merchant_order_id ]['terminal'] = true;
+                                $this->save_order_payment_attempts( $order, $attempts );
+                            }
                             $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
                             if ( $isStaleNonSuccessAttempt ) {
                                 $order->add_order_note( 'Previous Crypto payment attempt ' . $merchant_order_id . ' cancelled.' );
@@ -1260,6 +1371,11 @@ function pelago_payment_init() {
                             return array( 'ok' => true, 'http_code' => 200, 'body' => 'SUCCESS' );
                         }
                         if ( $orderStatusInt === 4 ) {
+                            if ( isset( $attempts[ $merchant_order_id ] ) ) {
+                                $attempts[ $merchant_order_id ]['state']    = 'failed';
+                                $attempts[ $merchant_order_id ]['terminal'] = true;
+                                $this->save_order_payment_attempts( $order, $attempts );
+                            }
                             $order->update_meta_data( '_pelago_last_ipn_hash', $event_fingerprint );
                             if ( $isStaleNonSuccessAttempt ) {
                                 $order->add_order_note( 'Previous Crypto payment attempt ' . $merchant_order_id . ' failed.' );
@@ -1290,7 +1406,8 @@ function pelago_payment_init() {
                             $order->set_transaction_id( $pelago_tx_id );
                         }
                         if ( isset( $attempts[ $merchant_order_id ] ) ) {
-                            $attempts[ $merchant_order_id ]['state'] = 'settled';
+                            $attempts[ $merchant_order_id ]['state']    = 'settled';
+                            $attempts[ $merchant_order_id ]['terminal'] = false;
                             $this->save_order_payment_attempts( $order, $attempts );
                         }
                         $order->update_meta_data( '_pelago_settled_merchant_order_id', $merchant_order_id );

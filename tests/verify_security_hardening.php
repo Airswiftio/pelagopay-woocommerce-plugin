@@ -1390,6 +1390,119 @@ $gateway->set_ipn_raw_body(
 assert_same( 'SUCCESS', $gateway->handle_ipn_request()['body'], 'Crypto orderStatus=4 (FAILED) returns SUCCESS' );
 assert_same( 'failed', get_committed_order( 7106 )->get_status(), 'B4 FIXED: Crypto orderStatus=4 maps to failed (not left pending with refund note)' );
 
+// ---------------------------------------------------------------------------
+// 13. B2 Boundary Regression (round2-boundaries): Active Attempts Never Evicted at Cap 20
+// ---------------------------------------------------------------------------
+$capOrder = new Mock_WC_Order( 7201, '199.00', 'USD', 'pelago_payment', 'pending' );
+$capOrder->save();
+
+$gateway->mockCurrencyReturn = json_encode( array( 'code' => 1, 'data' => '199.00' ) );
+$gateway->mockPelagoReturn   = json_encode(
+    array(
+        'code' => 0,
+        'data' => array(
+            'pelagoOrderId' => 'PO_CAP_OK',
+            'redirectUrl'   => 'https://unified-cashier.pelagotech.com/pay',
+        ),
+    )
+);
+
+$createdAttemptIds = array();
+for ( $i = 0; $i < 20; $i++ ) {
+    $res = $gateway->process_payment( 7201 );
+    assert_same( 'success', $res['result'], "Active attempt #" . ( $i + 1 ) . " created up to cap 20" );
+    $createdAttemptIds[] = json_decode( $gateway->lastPelagoCall['body'], true )['data']['merchantOrderId'];
+}
+assert_same( 20, count( array_unique( $createdAttemptIds ) ), '20 distinct active merchantOrderIds created' );
+
+// 21st concurrent active attempt MUST be refused without calling Pelago or evicting attempt #1!
+$gateway->lastPelagoCall = array();
+$attempt21Res            = $gateway->process_payment( 7201 );
+assert_same( 'failure', $attempt21Res['result'], 'B2 BOUNDARY FIXED: 21st concurrent active attempt is refused cleanly' );
+assert_same( array(), $gateway->lastPelagoCall, 'Pelago API not called when active attempt cap is full' );
+
+$storedAfter21 = json_decode( (string) get_committed_order( 7201 )->get_meta( '_pelago_payment_attempts' ), true );
+assert_same( 20, count( $storedAfter21 ), 'All 20 active attempts remain intact after refused 21st checkout' );
+$firstActiveId = $createdAttemptIds[0];
+assert_true( isset( $storedAfter21[ $firstActiveId ] ), 'First active attempt was NOT evicted' );
+
+// Confirm attempt #2 reaching confirmed terminal timeout (orderStatus=2) marks terminal=true, freeing 1 slot for a new 21st attempt while keeping attempt #1 active!
+$secondActiveId = $createdAttemptIds[1];
+$gateway->set_ipn_raw_body(
+    $signPlatformCallback(
+        array(
+            'merchantId'      => 10008,
+            'merchantOrderId' => $secondActiveId,
+            'orderId'         => 'CO_CAP_SECOND_TIMEOUT',
+            'coinId'          => null,
+            'amount'          => '0',
+            'paidAmount'      => '0',
+            'orderStatus'     => 2,
+            'payStatus'       => 0,
+        )
+    )
+);
+assert_same( 'SUCCESS', $gateway->handle_ipn_request()['body'], 'Attempt #2 confirmed timeout processed' );
+assert_same( 'pending', get_committed_order( 7201 )->get_status(), 'Order 7201 remains pending because 19 other active attempts exist' );
+
+$afterTimeoutAttempts = json_decode( (string) get_committed_order( 7201 )->get_meta( '_pelago_payment_attempts' ), true );
+assert_same( true, $afterTimeoutAttempts[ $secondActiveId ]['terminal'] ?? false, 'Confirmed timeout attempt #2 marked terminal=true' );
+
+// Now creating a new attempt (#21 overall) succeeds by reclaiming ONLY the confirmed-terminal attempt #2, keeping attempt #1 intact!
+$reclaimed21Res = $gateway->process_payment( 7201 );
+assert_same( 'success', $reclaimed21Res['result'], 'New checkout succeeds once 1 attempt is confirmed terminal' );
+$attempt21Id     = json_decode( $gateway->lastPelagoCall['body'], true )['data']['merchantOrderId'];
+$afterReclaimMap = json_decode( (string) get_committed_order( 7201 )->get_meta( '_pelago_payment_attempts' ), true );
+assert_same( 20, count( $afterReclaimMap ), 'Map pruned back to 20 by reclaiming only terminal attempt #2' );
+assert_true( ! isset( $afterReclaimMap[ $secondActiveId ] ), 'Confirmed-terminal attempt #2 was reclaimed' );
+assert_true( isset( $afterReclaimMap[ $firstActiveId ] ), 'Active attempt #1 is STILL preserved after 21st creation!' );
+assert_true( isset( $afterReclaimMap[ $attempt21Id ] ), 'Newly created 21st attempt is stored' );
+
+// Now valid paid callback for the VERY FIRST attempt (#1) arrives and MUST settle order 7201 to processing!
+$gateway->set_ipn_raw_body(
+    $signPlatformCallback(
+        array(
+            'merchantId'      => 10008,
+            'merchantOrderId' => $firstActiveId,
+            'orderId'         => 'CO_CAP_FIRST_PAID',
+            'coinId'          => 'SOLANA-USDC',
+            'amount'          => '199.00',
+            'paidAmount'      => '199.00',
+            'orderStatus'     => 1,
+            'payStatus'       => 2,
+        )
+    )
+);
+$firstPaidRes = $gateway->handle_ipn_request();
+assert_true( $firstPaidRes['ok'], 'B2 BOUNDARY FIXED: First active attempt settles cleanly even after 21st attempt lifecycle!' );
+assert_same( 'processing', get_committed_order( 7201 )->get_status(), 'Order 7201 transitioned to processing via first attempt' );
+assert_same( $firstActiveId, get_committed_order( 7201 )->get_meta( '_pelago_settled_merchant_order_id' ), 'Order 7201 settled by first attempt' );
+
+// Also verify fail-closed mutex behavior when $wpdb is missing
+$savedWpdb       = $GLOBALS['wpdb'];
+$GLOBALS['wpdb'] = null;
+$noDbOrder       = new Mock_WC_Order( 7299, '10.00', 'USD', 'pelago_payment', 'pending' );
+$noDbOrder->update_meta_data( '_pelago_expected_usd_amount', '10.00' );
+$noDbOrder->update_meta_data( '_pelago_merchant_order_id', '7299_1798055000' );
+$noDbOrder->save();
+$gateway->set_ipn_raw_body(
+    $signPlatformCallback(
+        array(
+            'merchantId'      => 10008,
+            'merchantOrderId' => '7299_1798055000',
+            'orderId'         => 'CO_NODB_7299',
+            'coinId'          => 'SOLANA-USDC',
+            'amount'          => '10.00',
+            'paidAmount'      => '10.00',
+            'orderStatus'     => 1,
+            'payStatus'       => 2,
+        )
+    )
+);
+$noDbRes         = $gateway->handle_ipn_request();
+$GLOBALS['wpdb'] = $savedWpdb;
+assert_same( 503, $noDbRes['http_code'], 'Mutex fails closed (HTTP 503) if $wpdb is unavailable' );
+
 // Clean up temp secret files
 @unlink( $prikeySecretFile );
 @unlink( $pgpaySecretFile );
